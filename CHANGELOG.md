@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1]
+
+### Changed
+
+- The seeder starts from `seed.flokicoin.org` and `seed.fpool.net`. They
+  replace the earlier ones.
+
 ## [0.1.0]
 
 First tagged release. The code predates this changelog; the entries below are
