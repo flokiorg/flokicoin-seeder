@@ -1,10 +1,17 @@
 name: Release
 
 # Mirrors the rest of the org: CHANGELOG.md is the version source of truth,
-# the workflow is dispatch-only, and it creates the tag itself. GoReleaser does
+# and the workflow creates the tag itself. GoReleaser does
 # not apply here -- this is C++ -- so the artifacts are extracted from the same
 # buildx images that get published.
 on:
+  # A merge to main that changes one of these releases the version on top of
+  # CHANGELOG.md, unless that is Unreleased or has its tag already.
+  push:
+    branches: [main]
+    paths:
+      - CHANGELOG.md
+      - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
       version:
@@ -12,18 +19,86 @@ on:
         required: false
         type: string
 
+# One release at a time. A run that waits is not cancelled by one that runs.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
-  contents: write
-  # Required to push the release image to ghcr.io.
-  packages: write
+  contents: read
 
 jobs:
-  release:
-    name: Release
+  # Decides, without any write access, whether there is something to release.
+  check:
+    name: Anything to release?
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      version: ${{ steps.decide.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Compare the top CHANGELOG.md heading with the tags
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Nothing to do is fine after a merge. Started by hand, it's an error.
+          nothing() {
+            if [ "$EVENT" = "push" ]; then
+              echo "::notice::No release: $1"
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+
+          TOP=$(grep -m1 -oP '^## \[\K[^\]]+' CHANGELOG.md || true)
+          VERSION="${VERSION_INPUT:-$TOP}"
+          if [ -z "$VERSION" ]; then
+            echo "::error::CHANGELOG.md has no '## [X.Y.Z]' heading"
+            exit 1
+          fi
+          if [ "$VERSION" = "Unreleased" ]; then
+            nothing "the top CHANGELOG.md heading is Unreleased"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a version like 1.2.3"
+            exit 1
+          fi
+
+          # 0: the tag exists. 2: it doesn't. Anything else: no answer, so stop.
+          CODE=0
+          git ls-remote --exit-code origin "refs/tags/v$VERSION" > /dev/null || CODE=$?
+          if [ "$CODE" = "0" ]; then
+            nothing "v$VERSION has its tag already. A tag never moves: take the next version number"
+          fi
+          if [ "$CODE" != "2" ]; then
+            echo "::error::Could not read the tags (git ls-remote: $CODE)"
+            exit 1
+          fi
+
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "To release: v$VERSION"
+
+  release:
+    name: Release
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Required to push the release image to ghcr.io.
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -36,25 +111,12 @@ jobs:
       - name: Build
         run: make
 
-      - name: Resolve version and notes from CHANGELOG.md
+      - name: Take the notes from CHANGELOG.md
         id: version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           set -euo pipefail
-          INPUT="${{ inputs.version }}"
-          TOP=$(grep -m1 -oP '^## \[\K[^\]]+' CHANGELOG.md || true)
-          if [ -z "$TOP" ]; then
-            echo "::error::no '## [x.y.z]' heading found in CHANGELOG.md"
-            exit 1
-          fi
-          if [ "$TOP" = "Unreleased" ]; then
-            echo "::error::topmost CHANGELOG.md heading is '## [Unreleased]' - rename it to the version being released and commit that first"
-            exit 1
-          fi
-          VERSION="${INPUT:-$TOP}"
-          if [ "$VERSION" != "$TOP" ]; then
-            echo "::error::requested version '$VERSION' is not the topmost CHANGELOG.md heading ('$TOP')"
-            exit 1
-          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           awk -v v="$VERSION" '
             $0 == "## [" v "]" { inside = 1; next }
@@ -68,14 +130,14 @@ jobs:
           echo "Releasing $VERSION"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Set up QEMU
         # Needed to build the linux/arm64 image on an amd64 runner.
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -132,15 +194,12 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Idempotent: a failed publish can be retried.
-          git tag -d "v$VERSION" 2>/dev/null || true
-          git push origin ":refs/tags/v$VERSION" 2>/dev/null || true
           # --cleanup=verbatim, or every markdown heading in the notes is stripped.
           git tag -a "v$VERSION" -F /tmp/notes.md --cleanup=verbatim
           git push origin "refs/tags/v$VERSION"
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           body_path: /tmp/notes.md
